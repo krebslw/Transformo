@@ -1,0 +1,53 @@
+# Demonstrate the use of the geoid fit operator for fitting a geoid model to gnss levelling data
+
+# Use ellipsoidal height vs levelled height as source- and target
+# Station,DVR90_KOTE,DVR90_T,H_EVRF2019,lat_etrs89,lon_etrs89,h_etrs89,source,t_source
+source_data:
+- name: Ellipsoidal height
+  type: csv
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "skip", "skip", "skip", "y", "x", "z", "skip", "t"]
+
+target_data:
+- name: Levelled heights
+  type: csv
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "z", "skip", "skip", "y", "x", "skip", "skip", "t"]
+
+
+operators:
+- name: Kriging operator that demonstrates how the a geoid model can be fitted to GNSS levelling data
+  type: geoidfit
+
+  # TODO: Implementer så man kan vælge "detrender operator" herfra
+
+  # Only input file is the gravimetric geoid. The geoidfit operator only use the metadata,
+  # since we already sampled the "real" data up in the GeoTiffDataSource.
+  gravimetric_geoid: ./test/data/kriging_data/gravgeoid2023.tif
+
+  # Name of output files
+  residual_surface: ./examples/kriging_operator_outdir/residual_surface.tif
+  corrector_surface: ./examples/kriging_operator_outdir/corrector_surface.tif
+  fitted_geoid: ./examples/kriging_operator_outdir/fitted_geoid.tif
+
+  # Tuning parameters.
+  # The geoidfit operator is set up to use the same params as gravsoft!
+  x_half: 60
+  stddev_minimum: 0.005
+  # grid_extent is inferred from the gravimetric geoid tif-file, so it is not set here
+
+
+presenters:
+- type: datasource_presenter
+  name: Present the datasource
+
+- type: coordinate_presenter
+  name: Coordinates. Det er den her der viser intermediate steps
+
+- type: residual_presenter
+  name: Present the datasource
+  coordinate_type: degrees
+
+- name: ENU Residuals
+  type: topocentricresidual_presenter
+  coordinate_type: degrees
