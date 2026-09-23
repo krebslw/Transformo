@@ -1,0 +1,78 @@
+# Showcase geoid fitting without pre- and postprocessing.
+#
+# The typical geoid fitting scenario is this:
+#
+# For some set of points, we use a gravimetric geoid as a "source",
+# and observed geoid undulations from a GNSS/levelling data set is
+# used as "target".
+#
+# Goal is to find some corrector surface that can be added to "source" in order to predict
+# "target". This is done with an operator that predicts the "kriging weights". (in the same way
+# that Helmert-operators predict Helmert-parameters.)
+# The kriging weights can then be used to evaluate the corrector surface anywhere.
+#
+# In practice, source is usually given as a geotiff, and we also want the
+# output corrector surface given as a geotiff, sampled at the same locations
+# as the source geotiff.
+#
+# Thus we use transformo's pre-processing to sample the geotiff at the target locations.
+# And we use post-processing of the kriging weights, to generate a new geotiff using
+# the same grid as the input geotiff.
+
+# TODO: lav en geotiff datasource
+# Problemet er, at transformo arbejder med "stationer", og sammenligner
+# kun source- og targetdata med ens stations
+# Men punkterne i en tif er ikke "stationer", så der er noget grundlæggende
+# der skal ændres i transformo, medmindre man skal lave en stor tilføjelse
+# hvor idéen om source og target data i transformo er markant anderledes.
+# source_data:
+# - name: "Gravgeoid sampled at target locations"
+#   type: geotiff
+#   filename: test/data/dk_gnsslev/gravgeoid2023.tif
+
+source_data:
+- name: Simulated gravgeoid data. Same as target, with added 32 cm
+        and +-0.5 cm random noise
+  type: csv
+  filename: test/data/dk_gnsslev/dk_gnsslev_simple_gravgeoid_simulated.csv
+  # filename: test/data/dk_gnsslev/dk_gnsslev_simple.csv
+
+target_data:
+- name: Observed geoid undulations from gnss/levelling
+  type: csv
+  filename: test/data/dk_gnsslev/dk_gnsslev_simple.csv
+
+operators:
+- name: Trend estimation to ensure stationarity before kriging. 3param Helmert
+        is equivalent to estimating a linear trend
+  type: helmert_3param
+- name: Compute kriging weights after subtraction of trend surface.
+  type: kriging
+  alpha: 100000 # karakteristisk afstand i [m]. svarer ca til halveringsafstand på 60 km
+  nugget: 0
+  c0_min:  0.000025 # min std afvigelse på 5 mm
+  # obs_var: 0.005
+  # c0_min:  0.000000005
+  geotiffin: test/data/dk_gnsslev/gravgeoid2023.tif
+  geotiffout: .arbejdsmapper/geoidfit_simple_residual_surface.tif
+
+presenters:
+- type: datasource_presenter
+  name: Data sources
+- type: coordinate_presenter
+  name: Coordinates
+- type: residual_presenter
+  name: Coordinate differences
+  coordinate_type: degrees
+  geojson_file: .arbejdsmapper/residuals.geojson
+- name: ENU Residuals
+  type: topocentricresidual_presenter
+  coordinate_type: degrees
+
+
+# måske man kunne lave en række parametre som alle
+# "datasources", "operators" og "presenters" har adgang til
+#
+# pipeline_parameters:
+# - type: filenames
+#   outfile: gravgeoid.tif
