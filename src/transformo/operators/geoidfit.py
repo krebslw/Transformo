@@ -1,28 +1,23 @@
 
 from __future__ import annotations
 
-import csv
-import enum
-from typing import Literal, Optional, Union
+from typing import Literal, Optional
 from pathlib import Path
 
 import numpy as np
-from pyproj import Transformer
-import rasterio
-from rasterio import Affine
 
-from transformo._typing import CoordinateMatrix, Matrix, Vector
-from transformo.core import Operator,CoordinateOverrides
+from pyproj import Transformer
+from pyproj.enums import TransformDirection
+
+from transformo._typing import CoordinateMatrix
+from transformo.core import Operator
 from transformo.datatypes import Parameter
-from transformo.datasources import CsvDataSource, DataSource
 from transformo.datasources.geotiff import (
     get_geotiff_points,
     read_geotiff_metadata,
-    sample_geotiff,
     write_geotiff,
 )
 
-import pyproj
 
 def _pairwise_euclidean_distances(
         X_geogr: tuple[np.ndarray],
@@ -31,12 +26,12 @@ def _pairwise_euclidean_distances(
     """
     Compute euclidean distances between points given in geographic coordinates
 
-    `geogr` are assumed to be tuples containing two or three equal length 1D-arrays, each
-    representing longitude, latitude and possibly ellipsoidal height coordinate
+    `X` and `Y` are assumed to be tuples containing two or three equal length 1D-arrays,
+    each representing longitude, latitude and possibly ellipsoidal height coordinate
     components. If height is not given, 0 is assumed.
 
-    `geogr1` and `geogr2` can have different number of points and if `geogr2` is not
-    given, the distances between all points in `geogr1` are then computed.
+    `X` and `Y` can have different number of points and if `Y` is not given, the distances
+    between all points in `X` are then computed.
     """
     if Y_geogr is None:
         Y_geogr = X_geogr
@@ -68,54 +63,64 @@ def _transform_geogr_2_geocentr(lon: np.ndarray, lat: np.ndarray, ellpsh: np.nda
 
 class GeoidfitOperator(Operator):
     """
-    A geoid fit operator that does everything
+    A geoid fitting operator that does everything
 
-    Same as the gravsoft operator, this does not use the source and target coordinates of transformo
-    In fact, theres no reason this operator should be in transformo and not be stand alone!
+
+    Actually now, it has become a very generic kriging estimator! Yay.
+    We could probably generalise it even more, to make it easier to exchange for example
+    the covariance function or other parts!
     """
-
     type: Literal["geoidfit"] = "geoidfit"
 
-    # Parameters
-    alpha: Optional[float] = None
+    # Tuning parameters
     x_half: Optional[float] = None
     stddev_minimum: Optional[float] = None
+
+    # Name of input gravimetric geoid grid. Source-coordinates to the operator is already assumed to
+    # be sampled in the gravimetric geoid grid.
+    # So here we actually just use the tif-file to read its metadata such as grid-extent for evaluating the
+    # kriging-function, and other metadata is just copied to the resulting output corrector surface tif-file.
+    gravimetric_geoid: Optional[str] = None
+
+    # Name of output corrector surface grid
+    corrector_surface: Optional[str] = None
+
+    # These params are only declared so we can use them internally. They are not meant to be set
+    # by the user
+    trend: Optional[float] = None
     c0: Optional[float] = None
-
-    # obs_var=observation variance.
-    # # sættes manuelt for nu. Måske kan man gøre så den tages fra
-    # datasourcens "sz" værdi, og bruge overrides=0.005**2 hvis data ikke har usikkerhed?
-    # obs_var: Optional[float] = None
-
-    nugget: Optional[float] = None
-    # grid_extent: str = None # grid_extent is inferred from the geotiffin (gravgeoid.tif)
-
-    gravsoft_data: str = None
-    gnsslev_data: Optional[str] = None
-    geotiffin: Optional[str] = None
-    geotiffout: Optional[str] = None
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
 
+        self.corrector_surface = Path(self.corrector_surface)
+        self.gravimetric_geoid = Path(self.gravimetric_geoid)
+
     def _parameter_list(self) -> list[Parameter]:
         params: list[Parameter] = []
-
+        params.append(Parameter("Trend", self.trend))
         return params
 
     def _proj_name(self) -> str:
-        return "noop"
+        return "vgridshift"
 
 
     def forward(self, coordinates: CoordinateMatrix) -> CoordinateMatrix:
         """
-        Forward method of the Gravsoft wrapper.
+        Forward method of the geoid fitter.
 
-        The current implementation does not use the source- nor target-coordinates for anything!
+        Simply adds the corrector surface to the source-coordinates using proj's vgridshift
         """
-        return coordinates
+        proj_string = f"+proj=vgridshift +grids=./{self.corrector_surface} +multiplier=1"
 
-    def covariance_function(self, distances: np.ndarray) -> np.ndarray:
+        transformer = Transformer.from_pipeline(proj_string)
+
+        transformed = np.asarray(transformer.transform(*coordinates.T, direction=TransformDirection.FORWARD)).T
+
+        return transformed
+
+
+    def covariance_function(self, distances: np.ndarray, c0: float, x_half: float) -> np.ndarray:
         """
         Compute covariance between points, given their pairwise-distances
 
@@ -126,47 +131,54 @@ class GeoidfitOperator(Operator):
         is used, where `c0` is the assumed prior variance (i.e. the sill estimated from variogram analysis),
         and alpha is the range-parameter, i.e. the characteristic spatial scale of features.
 
-        We have approximately that alpha = 0.595*xhalf, where xhalf is the "halving distance" of the covariance
-        function.
+        We have approximately that alpha = 0.595*x_half, where x_half is the "halving distance" of the covariance
+        function. This can be seen by solving 1/2 c(0) = 1/2 c0 = c(x_half).
         """
+        # distances are assumed to be in meters, so we multiply by 1000 to let users give x_half in kilometers
+        alpha = 0.595*x_half*1000
 
         # ensure alpha > 0
-        alpha = float(max(self.alpha, 1e-12))
+        alpha = float(max(alpha, 1e-12))
 
-        return self.c0 * (1.0 + distances / alpha) * np.exp(-distances / alpha)
+        return c0 * (1.0 + distances / alpha) * np.exp(-distances / alpha)
 
-    def invert_covariance_matrix(
+    def estimate_sill(self, data: np.ndarray):
+        """
+        Estimate sill (variance) of the data
+
+        If sill is lower than some prior known variance (possibly due to low number of data points), then
+        sill is set to the minimum variance.
+        """
+        c0_min = self.stddev_minimum**2
+
+        c0 = float(np.var(data, ddof=1))
+        return max(c0, c0_min)
+
+
+    def invert_kriging_matrix(
         self,
         distances: np.ndarray,
-        residuals: np.ndarray,
-        obs_var: Optional[Union[float, list, np.ndarray]] = None,
+        obs_var: np.ndarray,
     ):
+        """
+        Construct and invert the ordinary kriging matrix
+
+        `distances` is assumed to be the square matrix holding all the distances between
+        kriging points. Thus the diagonal is all 0's.
+        """
         n = len(distances)
         c0_min = self.stddev_minimum**2
 
-        if obs_var is None:
-            obs_var = np.zeros(n, dtype=float)
-        elif np.isscalar(obs_var):
-            obs_var = np.full(n, obs_var, dtype=float)
-        else:
-            # ellers antages obs_var at være array med længde n
-            pass
-
-        # hvis observationernes varians er lavere end minimumsværdien sættes de til denne
+        # set observation variances to the minimum value, if they are too small
         obs_var = np.maximum(obs_var, c0_min)
 
-        # Estimer proces-varians c0 (sill) fra residualerne
-        c0 = float(np.var(residuals, ddof=1))
-        c0 = max(c0, c0_min)
-        self.c0 = c0
+        # compute covariance matrix
+        cov_process_dd = self.covariance_function(distances, self.c0, self.x_half)
 
-        # Kovariansfunktion
-        cov_process_dd = self.covariance_function(distances)
-
-        # Læg observationers varians (obs_var) og nugget på diagonalen
+        # Add observation variances to the diagonal
+        # If we used a nugget, this would be the place to add it to the diagonal
         nugget = 0
-        diag_add = obs_var + float(nugget + 1e-12)
-        cov_dd = cov_process_dd + np.eye(n) * diag_add
+        cov_dd = cov_process_dd + np.eye(n) * (obs_var + nugget)
 
         # Build OK-system
         K = np.zeros((n + 1, n + 1))
@@ -179,64 +191,16 @@ class GeoidfitOperator(Operator):
 
         return inv_cov_xx
 
-    def read_the_data(self) -> tuple[DataSource, DataSource]:
-        koter = CsvDataSource(
-            self.gnsslev_data,
-            columns= [
-                "station",
-                "z",
-                "skip",
-                "skip",
-                "y",
-                "x",
-                "skip",
-                "skip",
-                "t"
-            ],
-            # overrides=CoordinateOverrides(sx=0, sy=0, sz=0.005) # virker ikke
-        )
-        ellpsh = CsvDataSource(
-            self.gnsslev_data,
-            columns= [
-                "station",
-                "skip",
-                "skip",
-                "skip",
-                "y",
-                "x",
-                "z",
-                "skip",
-                "t"
-            ],
-        )
 
-        # construct new datasource by subtracting the z values of previous two
-        geoid_observed_coords = koter.coordinate_matrix
-        geoid_observed_coords[:,2] = ellpsh.coordinate_matrix[:,2] - koter.coordinate_matrix[:,2]
-
-        geoid_obs = koter.update_coordinates(geoid_observed_coords)
-
-        # gravimetric geoid is sampled at same locations
-        geoid_grav_coords = self.sample_tif(koter.coordinate_matrix)
-
-        geoid_grav = koter.update_coordinates(geoid_grav_coords)
-
-        return geoid_obs, geoid_grav
-
-    def read_gravsoft_data(self) -> DataSource:
-        gs = CsvDataSource(
-            self.gravsoft_data,
-            columns= [
-                "station",
-                "y",
-                "x",
-                "t", # this is not t! but we dont need it but Transformo requires it...
-                "z",
-            ],
-        )
-        return gs
-
-    def compute_predictions(self, residuals, inv_cov_xx, cov_xy):
+    def compute_predictions(
+        self,
+        residuals: np.ndarray,
+        inv_cov_xx: np.ndarray,
+        cov_xy: np.ndarray,
+    ):
+        """
+        Compute the predicted residual surface
+        """
         n, m = cov_xy.shape
 
         # Construct the "right hand side" of the equation -- a matrix corresponding
@@ -255,14 +219,28 @@ class GeoidfitOperator(Operator):
         mu = sol[-1, :]
 
         # Compute predictions and their estimated variances
-        Zhat_flat = residuals[None, :] @ weights
+        predictions_flat = residuals[None, :] @ weights
 
         # Kriging-varians (proces-varians): c0 - c^T w + mu
         cTw = np.einsum("im,im->m", cov_xy, weights)
         sigma2 = self.c0 - cTw + mu
         sigma2 = np.maximum(sigma2, 0.0)
 
-        return Zhat_flat, sigma2
+        return predictions_flat, sigma2
+
+    def estimate_trend(
+        self,
+        source_coordinates: CoordinateMatrix,
+        target_coordinates: CoordinateMatrix,
+    ) -> tuple[float, np.ndarray]:
+        """Very simple trend estimation
+
+        It's just a flat bias!
+        Returns the estimated trend and the residuals
+        """
+        trend = np.mean(target_coordinates[:, 2] - source_coordinates[:, 2])
+        residuals = (target_coordinates[:, 2] - source_coordinates[:, 2])-trend
+        return trend, residuals
 
     def estimate(
         self,
@@ -272,67 +250,63 @@ class GeoidfitOperator(Operator):
         target_weights: CoordinateMatrix,
     ) -> None:
         """
-        Estimate the fitted geoid to gnss-levelling data
+        Estimate the corrector surface using ordinary kriging
+
+        The corrector surface is the surface describing the difference between
+        source- and target heights.
         """
-        # geoid_obs, geoid_grav = self.read_the_data()
+        lon = target_coordinates[:, 0]
+        lat = target_coordinates[:, 1]
 
-        # use original data from DVR90(2023)
-        geoid_obs = self.read_gravsoft_data()
+        # First ensure stationarity by estimating a trend surface and corresponding residuals.
+        # it is these residuals that we are trying to model using kriging.
+        self.trend, residuals = self.estimate_trend(source_coordinates, target_coordinates)
 
-        # gravimetric geoid is sampled at same locations
-        geoid_grav_coords = sample_geotiff(self.geotiffin , geoid_obs.coordinate_matrix)
-        geoid_grav = geoid_obs.update_coordinates(geoid_grav_coords)
+        # Estimate noise floor (sill) aka variance of the residuals
+        self.c0 = self.estimate_sill(residuals)
 
-        lon = geoid_obs.coordinate_matrix[:, 0]
-        lat = geoid_obs.coordinate_matrix[:, 1]
-
-        source_z = geoid_grav.coordinate_matrix[:,2]
-        target_z = geoid_obs.coordinate_matrix[:, 2]
-
-        # it is this residual surface between the observed geoid and the gravimetric geoid
-        # that we are trying to model!
-        residuals = target_z-source_z
+        # get observation variances as the inverse weights
+        obs_var = 1/target_weights[:, 2]
 
         # Compute and invert covariance matrix (Cxx), to get inv(Cxx)
-        self_distances = _pairwise_euclidean_distances(X_geogr=(lon, lat))
-        inv_cov_xx = self.invert_covariance_matrix(
-            self_distances,
-            residuals,
-            obs_var=0.005**2,
+        XX_distances = _pairwise_euclidean_distances(X_geogr=(lon, lat))
+        inv_cov_xx = self.invert_kriging_matrix(
+            XX_distances,
+            obs_var=obs_var,
         )
 
         # read gravgeoid geotiff to get a list of all the grid points
         # these are used as prediction points for the kriging
-        p_lon, p_lat = get_geotiff_points(self.geotiffin)
+        p_lon, p_lat = get_geotiff_points(self.gravimetric_geoid)
 
         # compute covariance matrix between all input points X (gnsslev) and the gridded
         # prediction points Y
-        distances = _pairwise_euclidean_distances(X_geogr=(lon, lat), Y_geogr=(p_lon, p_lat))
-        cov_xy = self.covariance_function(distances)
+        XY_distances = _pairwise_euclidean_distances(X_geogr=(lon, lat), Y_geogr=(p_lon, p_lat))
+        cov_xy = self.covariance_function(XY_distances, self.c0, self.x_half)
 
-        Zhat_flat,sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
+        corrector_flat, sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
 
-        # Write output raster, using metadata from input raster
-        metadata = read_geotiff_metadata(self.geotiffin)
-        self.geotiffout = Path(self.geotiffout)
-        error_grid_filename = self.geotiffout.with_stem(self.geotiffout.stem+"_errors")
+        # Now we reapply the estimated trend (which is for now just a bias)
+        corrector_flat += self.trend
 
-        write_geotiff(self.geotiffout, data_flat=Zhat_flat, metadata=metadata)
-        write_geotiff(error_grid_filename, data_flat=sigma2, metadata=metadata)
+        # Write output rasters, using metadata from gravgeoid raster
+        metadata = read_geotiff_metadata(self.gravimetric_geoid)
+        self.corrector_surface = Path(self.corrector_surface)
+        error_grid_filename = self.corrector_surface.with_stem(self.corrector_surface.stem+"_errors")
 
-        # Now we do all the same as above! But do it for the same points as the input points
-        # i.e. p_lon, p_lat = lon, lat
-        # mu, weights = self._compute_weights(lon, lat, lon, lat, inv_cov_xx)
+        write_geotiff(self.corrector_surface, data_flat=corrector_flat, metadata=metadata)
 
-        cov_xy = self.covariance_function(self_distances)
-        deltaN_flat, sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
+        # output error estimates as standard deviations, in mm!
+        write_geotiff(error_grid_filename, data_flat=np.sqrt(sigma2)*1000, metadata=metadata)
 
-        # TODO: Save deltaN_flat and sigma2! these are the predictions of the geoid in the
-        # fitting points. Subtract deltaN_flat from observed geoid in source points "geoid_obs"
-        # get the "residuals" i.e. the main way we quantify the fitting!
+        # Until now we have just estimated the grid file. Now the task is to estimate
+        # the fitted geoid in the fitting points for evaluating performance and comparing to target coordinates
 
+        # For this, we can again use kriging directly, by computing the value at the exact
+        # fitting points. Or we can use the grid in a simple proj operation <-- for this
+        # to work, the grid must be quite fine (not coarse). Latter would be "most
+        # correct" in the sense that it is the proj operation using the grid, that will be
+        # used by the users! If the grid is too coarse then we will not be able to get the
+        # value of the gravimetric geoid very precisely anyway. But the grid could also be too fine, and then
+        # there might be a point in downsampling it. hmm.
         return
-
-
-if __name__ == "__main__":
-    ...
