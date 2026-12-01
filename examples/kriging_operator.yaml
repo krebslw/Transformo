@@ -1,39 +1,52 @@
-# Demonstrate the use of the kriging operator for fitting a geoid model to gnss levelling data
+# Demonstrate the use of the geoid fit operator for fitting a geoid model to gnss levelling data
 
 source_data:
-# - name: some source data that are not used for anything!
-#   type: csv
-#   filename: test/data/dk_cors_itrf2014.csv
+- name: Gravimetric geoid, sampled at the same locations as the target GNSS-levelling data
+  type: geotiff
+  tif_filename: ./test/data/kriging_data/gravgeoid2023.tif
 
-- name: gnsslevellingdata
-  type: csv
-  filename: test/data/kriging_data/dk_gnsslev.csv
-  columns: [station, z, skip, skip, y, x, skip, skip, t]
+  # below this are the details necessary for reading the csv-file
+  filename: ./test/data/kriging_data/143_isl_rettelser_v01_with_column_labels.n
+  columns: ["station", "y", "x", "skip", "z", "sz"]
+
 
 target_data:
-- name: some target data that are not used for anything!
+- name: GNSS-levelling data used for DVR90(2023) geoid
   type: csv
-  filename: test/data/dk_cors_etrs89.csv
+  filename: ./test/data/kriging_data/143_isl_rettelser_v01_with_column_labels.n
+  # column with levelled heights is not used
+  columns: ["station", "y", "x", "skip", "z", "sz"]
+
 
 operators:
 - name: Kriging operator that demonstrates how the a geoid model can be fitted to GNSS levelling data
   type: geoidfit
 
+  # Only input file is the gravimetric geoid. The geoidfit operator only use the metadata,
+  # since we already sampled the "real" data up in the GeoTiffDataSource.
+  gravimetric_geoid: ./test/data/kriging_data/gravgeoid2023.tif
 
-  gnsslev_data: ./test/data/kriging_data/dk_gnsslev.csv
-  gravsoft_data: ./test/data/kriging_data/143_isl_rettelser_v01_with_column_labels.n
+  # Name of output files
+  corrector_surface: ./examples/kriging_operator_outdir/corrector_surface.tif
 
-  geotiffin: ./test/data/kriging_data/gravgeoid2023.tif
-  geotiffout: ./examples/kriging_operator_outdir/fitted_geoid.tif
-
-  # the kriging operator uses the same params as gravsoft!
-  # alpha = 0.595 * xhalf
-  alpha: 35000 # approx 60 km
+  # Tuning parameters.
+  # The geoidfit operator is set up to use the same params as gravsoft!
+  x_half: 60
   stddev_minimum: 0.005
-  grid_extent: 53.5000 58.00 7.0000 17.000020  0.010 0.0166667
+  # grid_extent is inferred from the gravimetric geoid tif-file, so it is not set here
 
-  outdir: examples/kriging_operator_outdir/
 
 presenters:
-- type: dummy_presenter
-  name: The kriging operator has nothing to present!
+- type: datasource_presenter
+  name: Present the datasource
+
+- type: coordinate_presenter
+  name: Coordinates. Det er den her der viser intermediate steps
+
+- type: residual_presenter
+  name: Present the datasource
+  coordinate_type: degrees
+
+- name: ENU Residuals
+  type: topocentricresidual_presenter
+  coordinate_type: degrees
