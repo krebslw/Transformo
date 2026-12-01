@@ -19,7 +19,6 @@ from .helmert import (
 )
 from .proj import ProjOperator
 from .gravsoft_wrapper import GravsoftOperator
-from .kriging import KrigingOperator
 from .geoidfit import GeoidfitOperator
 
 __all__ = [
@@ -31,7 +30,6 @@ __all__ = [
     "RotationConvention",
     "ProjOperator",
     "GravsoftOperator",
-    "KrigingOperator",
     "GeoidfitOperator",
 ]
 
