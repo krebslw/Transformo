@@ -173,3 +173,23 @@ class CsvDataSource(DataSource):
 
         for coordinate in self.coordinates:
             logger.info(coordinate)
+
+
+class CsvAdder(CsvDataSource):
+    """Add two Z-values from the same CsvSource-file"""
+    type: Literal["csvadder"] = "csvadder"
+
+    columns1: list = None
+    columns2: list = None
+
+    def __init__(self, *args, **kwargs):
+        kwargs["columns"] = kwargs["columns1"]
+        super().__init__(*args, **kwargs,)
+
+        kwargs["type"] = "csv"
+        kwargs["columns"] = kwargs["columns2"]
+        other = CsvDataSource(*args, **kwargs,)
+
+        # Update z-values by adding z-values from other
+        for coord, other_coord in zip(self.coordinates, other.coordinates):
+            coord.z += other_coord.z
