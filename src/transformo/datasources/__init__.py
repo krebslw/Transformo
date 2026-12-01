@@ -8,6 +8,7 @@ from transformo.core import CombinedDataSource, DataSource
 
 from .bernese import BerneseCrdDataSource
 from .csv import CsvColumns, CsvDataSource
+from .geotiff import GeoTiffDataSource
 
 __all__ = [
     "CombinedDataSource",
@@ -15,4 +16,5 @@ __all__ = [
     "CsvColumns",
     "CsvDataSource",
     "BerneseCrdDataSource",
+    "GeoTiffDataSource",
 ]

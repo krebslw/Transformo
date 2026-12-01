@@ -1,19 +1,14 @@
-import os
+
 from pathlib import Path
 from typing import Literal
 
-import pydantic
+import numpy as np
 import pyproj
 
-import numpy as np
-
-from transformo import logger
-from transformo.core import DataSource
-from transformo.datatypes import Coordinate
 from transformo._typing import CoordinateMatrix
+from transformo.datasources import CsvDataSource
 
 import rasterio
-from rasterio import Affine
 
 
 # Tiff file utilities
@@ -61,8 +56,9 @@ def sample_geotiff(geotiff: Path, coordinates: CoordinateMatrix) -> CoordinateMa
     sampler = pyproj.Transformer.from_pipeline(f"+proj=vgridshift +grids={geotiff} +multiplier=1")
 
     # set z value to zero so we just get the value of the tiff
-    coordinates[:,2] = 0
-    return np.asarray(sampler.transform(*coordinates.T)).T
+    coords = np.copy(coordinates)
+    coords[:,2] = 0
+    return np.asarray(sampler.transform(*coords.T)).T
 
 def get_geotiff_points(geotiff: Path) -> tuple[np.ndarray, np.ndarray]:
     """
@@ -81,25 +77,21 @@ def get_geotiff_points(geotiff: Path) -> tuple[np.ndarray, np.ndarray]:
     ys = np.asarray(ys, dtype=float)
     return xs, ys
 
-# class GeoTiffDataSource(DataSource):
-#     """
-#     Datasource for geotiffs
-#     """
-#     type: Literal["geotiff"] = "geotiff"
-#     filename: os.PathLike | str
-#     image = rasterio.io.DatasetReader
+class GeoTiffDataSource(CsvDataSource):
+    """
+    Datasource for geotiffs
 
-#     def __init__(self, **kwargs):
-#         super().__init__(**kwargs)
-#         image = rasterio.open(self.filename)
+    Use a CsvDataSource as a basis for sampling a Geotiff.
 
-#         # with rasterio.open(self.filename) as src:
-#         #     meta = src.meta.copy()
-#         #     width = src.width
-#         #     height = src.height
-#         #     transform: Affine = src.transform
-#         #     crs = src.crs
-#         #     nodata = src.nodata
-#         #     # læs hele båndet (kan være stort)
-#         #     tif_array = src.read(1).astype(float)
-#         #     breakpoint()
+    Ignores the z-value in the CsvSource and overwrites it with the value sampled from the
+    GeoTiff.
+    """
+    type: Literal["geotiff"] = "geotiff"
+    tif_filename: str = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        tif_sampled = sample_geotiff(self.tif_filename, self.coordinate_matrix)
+        for i, coord in enumerate(self.coordinates):
+            coord.z = tif_sampled[i,2]
