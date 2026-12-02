@@ -22,6 +22,8 @@ operators:
 - name: Kriging operator that demonstrates how the a geoid model can be fitted to GNSS levelling data
   type: geoidfit
 
+  # TODO: Implementer så man kan vælge "detrender operator" herfra
+
   # Only input file is the gravimetric geoid. The geoidfit operator only use the metadata,
   # since we already sampled the "real" data up in the GeoTiffDataSource.
   gravimetric_geoid: ./test/data/kriging_data/gravgeoid2023.tif
