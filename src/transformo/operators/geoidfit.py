@@ -18,6 +18,7 @@ from transformo.datasources.geotiff import (
     write_geotiff,
 )
 
+from transformo.operators import Helmert3Param, Helmert7Param
 
 def _pairwise_euclidean_distances(
         X_geogr: tuple[np.ndarray],
@@ -87,6 +88,7 @@ class GeoidfitOperator(Operator):
 
     # These params are only declared so we can use them internally. They are not meant to be set
     # by the user
+    _params: Optional[list] = []
     trend: Optional[float] = None
     c0: Optional[float] = None
 
@@ -98,8 +100,8 @@ class GeoidfitOperator(Operator):
 
     def _parameter_list(self) -> list[Parameter]:
         params: list[Parameter] = []
-        params.append(Parameter("Trend", self.trend))
-        return params
+        params.append(Parameter("Residual variance", self.c0))
+        return self._params + params
 
     def _proj_name(self) -> str:
         return "vgridshift"
@@ -219,28 +221,14 @@ class GeoidfitOperator(Operator):
         mu = sol[-1, :]
 
         # Compute predictions and their estimated variances
-        predictions_flat = residuals[None, :] @ weights
+        predictions_flat = residuals @ weights
 
-        # Kriging-varians (proces-varians): c0 - c^T w + mu
+        # Kriging-variance (process-variance): c0 - c^T w + mu
         cTw = np.einsum("im,im->m", cov_xy, weights)
         sigma2 = self.c0 - cTw + mu
         sigma2 = np.maximum(sigma2, 0.0)
 
         return predictions_flat, sigma2
-
-    def estimate_trend(
-        self,
-        source_coordinates: CoordinateMatrix,
-        target_coordinates: CoordinateMatrix,
-    ) -> tuple[float, np.ndarray]:
-        """Very simple trend estimation
-
-        It's just a flat bias!
-        Returns the estimated trend and the residuals
-        """
-        trend = np.mean(target_coordinates[:, 2] - source_coordinates[:, 2])
-        residuals = (target_coordinates[:, 2] - source_coordinates[:, 2])-trend
-        return trend, residuals
 
     def estimate(
         self,
@@ -252,15 +240,38 @@ class GeoidfitOperator(Operator):
         """
         Estimate the corrector surface using ordinary kriging
 
-        The corrector surface is the surface describing the difference between
-        source- and target heights.
+        We use kriging to estimate all the grid points in an interpolation grid,
+        representing the corrector surface. The interpolation grid can then be used
+        by PROJ as the transformation between source and target.
         """
-        lon = target_coordinates[:, 0]
-        lat = target_coordinates[:, 1]
+        lon, lat = target_coordinates[:, 0], target_coordinates[:, 1]
 
-        # First ensure stationarity by estimating a trend surface and corresponding residuals.
-        # it is these residuals that we are trying to model using kriging.
-        self.trend, residuals = self.estimate_trend(source_coordinates, target_coordinates)
+        # Read gravgeoid geotiff to get flattened lists of all the grid points
+        # these are used as prediction points for the kriging
+        p_lon, p_lat = get_geotiff_points(self.gravimetric_geoid)
+
+        # First we ensure stationarity by detrending the data. This is done by estimating
+        # some (simple) trend surface and corresponding residuals.
+        # The residuals are then modelled using kriging
+        detrender = BiasEstimator()
+
+        # These two detrenders work as well!!! The 3 param is basically identical to BiasEstimator. But
+        # Helmert3Param is a bit more sophisticated since it uses the weights as well
+        # detrender = Helmert7Param(convention="position_vector")
+        detrender = Helmert3Param()
+
+        detrender.estimate(
+            source_coordinates,
+            target_coordinates,
+            source_weights,
+            target_weights
+        )
+        # Add the detrender's params to the GeoidFitOperator's params list
+        self._params = detrender._parameter_list()
+
+        # Apply the estimated trend to the source_coordinates and compute residuals
+        source_coordinates = detrender.forward(source_coordinates)
+        residuals = target_coordinates[:, 2] - source_coordinates[:, 2]
 
         # Estimate noise floor (sill) aka variance of the residuals
         self.c0 = self.estimate_sill(residuals)
@@ -275,22 +286,23 @@ class GeoidfitOperator(Operator):
             obs_var=obs_var,
         )
 
-        # read gravgeoid geotiff to get a list of all the grid points
-        # these are used as prediction points for the kriging
-        p_lon, p_lat = get_geotiff_points(self.gravimetric_geoid)
-
-        # compute covariance matrix between all input points X (gnsslev) and the gridded
+        # Compute covariance matrix between all input points X (gnsslev) and the
         # prediction points Y
         XY_distances = _pairwise_euclidean_distances(X_geogr=(lon, lat), Y_geogr=(p_lon, p_lat))
         cov_xy = self.covariance_function(XY_distances, self.c0, self.x_half)
 
-        corrector_flat, sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
+        residuals_predictions, sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
 
         # Now we reapply the estimated trend (which is for now just a bias)
-        corrector_flat += self.trend
+        # The detrender might also be e.g. a slanted surface, therefore we have to provide lon,
+        # lat and in the proper CoordinateMatrix format as well.
+        # But, for saving the corrector surface as a tif, we only need the z-value which is
+        # therefore extracted promptly afterwards
+        corrector_flat = detrender.forward(np.column_stack((p_lon, p_lat, residuals_predictions)))[:, 2]
 
         # Write output rasters, using metadata from gravgeoid raster
         metadata = read_geotiff_metadata(self.gravimetric_geoid)
+
         self.corrector_surface = Path(self.corrector_surface)
         error_grid_filename = self.corrector_surface.with_stem(self.corrector_surface.stem+"_errors")
 
@@ -299,14 +311,52 @@ class GeoidfitOperator(Operator):
         # output error estimates as standard deviations, in mm!
         write_geotiff(error_grid_filename, data_flat=np.sqrt(sigma2)*1000, metadata=metadata)
 
-        # Until now we have just estimated the grid file. Now the task is to estimate
-        # the fitted geoid in the fitting points for evaluating performance and comparing to target coordinates
 
-        # For this, we can again use kriging directly, by computing the value at the exact
-        # fitting points. Or we can use the grid in a simple proj operation <-- for this
-        # to work, the grid must be quite fine (not coarse). Latter would be "most
-        # correct" in the sense that it is the proj operation using the grid, that will be
-        # used by the users! If the grid is too coarse then we will not be able to get the
-        # value of the gravimetric geoid very precisely anyway. But the grid could also be too fine, and then
-        # there might be a point in downsampling it. hmm.
-        return
+class BiasEstimator(Operator):
+    """Very simple estimator of bias in the Z-direction
+
+    Solves the simple problem
+
+        Y = μ + X + ε
+
+    where μ is the bias, and Y and X are the target- and source-heights respectively, and
+    ε are the residuals.
+
+    Implemented as a Transformo operator for usage in other pipelines
+
+    TODO: maybe we can just use helmert 3 param
+    """
+    type: Literal["bias"] = "bias"
+    bias: float = None
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+
+    def _parameter_list(self) -> list[Parameter]:
+        params: list[Parameter] = []
+        params.append(Parameter("bias", self.bias))
+        return params
+
+    def _proj_name(self) -> str:
+        return "noop"
+
+    def estimate(
+        self,
+        source_coordinates: CoordinateMatrix,
+        target_coordinates: CoordinateMatrix,
+        source_weights: CoordinateMatrix,
+        target_weights: CoordinateMatrix,
+    ) -> None:
+        self.bias = np.mean(target_coordinates[:, 2] - source_coordinates[:, 2])
+
+    def forward(self, coordinates: CoordinateMatrix) -> CoordinateMatrix:
+        """Forward method of the bias estimator adds the bias"""
+        coords = coordinates.copy()
+        coords[:,2] = coords[:,2]  + self.bias
+        return coords
+
+    def inverse(self, coordinates: CoordinateMatrix) -> CoordinateMatrix:
+        """Inverse method of the bias estimator subtracts the bias"""
+        coords = coordinates.copy()
+        coords[:,2] = coords[:,2] - self.bias
+        return coords
