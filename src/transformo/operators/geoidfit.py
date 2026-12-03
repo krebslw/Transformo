@@ -16,6 +16,8 @@ from transformo.datasources.geotiff import (
     get_geotiff_points,
     read_geotiff_metadata,
     write_geotiff,
+    sample_geotiff,
+    add_geotiffs,
 )
 
 from transformo.operators import Helmert3Param, Helmert7Param
@@ -77,14 +79,12 @@ class GeoidfitOperator(Operator):
     x_half: Optional[float] = None
     stddev_minimum: Optional[float] = None
 
-    # Name of input gravimetric geoid grid. Source-coordinates to the operator is already assumed to
-    # be sampled in the gravimetric geoid grid.
-    # So here we actually just use the tif-file to read its metadata such as grid-extent for evaluating the
-    # kriging-function, and other metadata is just copied to the resulting output corrector surface tif-file.
+    # Name of input gravimetric geoid grid
     gravimetric_geoid: Optional[str] = None
 
-    # Name of output corrector surface grid
+    # Names of output corrector surface and fitted geoid grids
     corrector_surface: Optional[str] = None
+    fitted_geoid: Optional[str] = None
 
     # These params are only declared so we can use them internally. They are not meant to be set
     # by the user
@@ -97,6 +97,7 @@ class GeoidfitOperator(Operator):
 
         self.corrector_surface = Path(self.corrector_surface)
         self.gravimetric_geoid = Path(self.gravimetric_geoid)
+        self.fitted_geoid = Path(self.fitted_geoid)
 
     def _parameter_list(self) -> list[Parameter]:
         params: list[Parameter] = []
@@ -111,9 +112,10 @@ class GeoidfitOperator(Operator):
         """
         Forward method of the geoid fitter.
 
-        Simply adds the corrector surface to the source-coordinates using proj's vgridshift
+        Transforms ellipsoidal heights to physical heights above the geoid, using the
+        fitted geoid grid.
         """
-        proj_string = f"+proj=vgridshift +grids=./{self.corrector_surface} +multiplier=1"
+        proj_string = f"+proj=vgridshift +grids=./{self.fitted_geoid} +multiplier=-1"
 
         transformer = Transformer.from_pipeline(proj_string)
 
@@ -143,6 +145,7 @@ class GeoidfitOperator(Operator):
         alpha = float(max(alpha, 1e-12))
 
         return c0 * (1.0 + distances / alpha) * np.exp(-distances / alpha)
+
 
     def estimate_sill(self, data: np.ndarray):
         """
@@ -238,11 +241,59 @@ class GeoidfitOperator(Operator):
         target_weights: CoordinateMatrix,
     ) -> None:
         """
-        Estimate the corrector surface using ordinary kriging
+        Estimate the fitted geoid using ordinary kriging
 
-        We use kriging to estimate all the grid points in an interpolation grid,
-        representing the corrector surface. The interpolation grid can then be used
-        by PROJ as the transformation between source and target.
+        In the general case we usually estimate a transformation like so:
+
+            target = f(source) + ε
+
+        where both target and source are formally vectors representing a point in 3D
+        space, i.e. with an X, Y, and Z component:
+
+            source = [lon_s, lat_s, Z_s] and target = [lon_t, lat_t, Z_t]
+
+        In this case, we are using the physical heights "H" as target, and ellipsoidal
+        height "h" as source, and are not concerned with explaining differences in
+        geographical position of the source- and target coordinates, i.e. we assume lon_s
+        = lon_t and lat_s = lat_t.
+
+        We can model the difference, using the gravimetric geoid, using the relation h - H
+        = N_grav:
+
+            f(source) = h - N_grav
+
+        However, this will usually produce errors ε with a significant bias, due to
+        different reference levels of the gravimetric geoid and the physical height
+        system. The model can therefore further improved by adding a trend term T:
+
+            f(source) = h - N_grav + T
+
+        where the trend T might be dependent on the points' positions, such as a tilted plan
+        or higher order polynomial surface.
+
+        Assuming that the residuals ε are now stationary, we can describe them by a ordinary
+        kriging.
+
+        In practice, we remove and estimate the signal parts sequentially:
+
+        1) remove contribution from gravimetric geoid
+        H = (h - N_grav) + ε_1
+
+        2) compute trend T of ε_1 and remove:
+        ε_1 = T(...) + ε_2
+
+        3) compute kriged surface K based on residuals ε_2 from previous step:
+        ε_2 = K(...) + ε_3
+
+        4) Add back all the contributions, to get the final fitted geoid f(source):
+        f(source) = K(...) + T(...) + N_grav
+
+        The surface C(...) = K(...) + T(...) is usually described as the "corrector surface"
+        as it is the correction made to the gravimetric geoid by the geoid fitting process.
+
+        The errors from the kriging process can be made arbitrarily small in the fiting points,
+        thus it is necessary to perform external validation of the fitted geoid, possibly through
+        "leave-X-out" cross-validation.
         """
         lon, lat = target_coordinates[:, 0], target_coordinates[:, 1]
 
@@ -250,28 +301,27 @@ class GeoidfitOperator(Operator):
         # these are used as prediction points for the kriging
         p_lon, p_lat = get_geotiff_points(self.gravimetric_geoid)
 
-        # First we ensure stationarity by detrending the data. This is done by estimating
-        # some (simple) trend surface and corresponding residuals.
-        # The residuals are then modelled using kriging
-        detrender = BiasEstimator()
+        # get observed and gravimetric geoid values in CoordinateMatrix form
+        geoid_obs = np.column_stack((lon, lat, source_coordinates[:, 2] - target_coordinates[:, 2]))
+        geoid_grav = sample_geotiff(self.gravimetric_geoid, source_coordinates)
 
-        # These two detrenders work as well!!! The 3 param is basically identical to BiasEstimator. But
-        # Helmert3Param is a bit more sophisticated since it uses the weights as well
-        # detrender = Helmert7Param(convention="position_vector")
+        # First we ensure stationarity by detrending the data. This is done by estimating
+        # some (simple) trend surface, and corresponding residuals.
+        # The residuals are then modelled using kriging
         detrender = Helmert3Param()
 
         detrender.estimate(
-            source_coordinates,
-            target_coordinates,
-            source_weights,
-            target_weights
+            source_coordinates = geoid_grav,
+            target_coordinates = geoid_obs,
+            source_weights = source_weights,
+            target_weights = target_weights,
         )
         # Add the detrender's params to the GeoidFitOperator's params list
         self._params = detrender._parameter_list()
 
-        # Apply the estimated trend to the source_coordinates and compute residuals
-        source_coordinates = detrender.forward(source_coordinates)
-        residuals = target_coordinates[:, 2] - source_coordinates[:, 2]
+        # Apply the estimated trend to gravimetric geoid and compute residuals
+        geoid_obs_approx = detrender.forward(geoid_grav)
+        residuals = geoid_obs[:, 2] - geoid_obs_approx[:, 2]
 
         # Estimate noise floor (sill) aka variance of the residuals
         self.c0 = self.estimate_sill(residuals)
@@ -293,12 +343,15 @@ class GeoidfitOperator(Operator):
 
         residuals_predictions, sigma2 = self.compute_predictions(residuals, inv_cov_xx, cov_xy)
 
-        # Now we reapply the estimated trend (which is for now just a bias)
-        # The detrender might also be e.g. a slanted surface, therefore we have to provide lon,
+        # Reapply the estimated trend
+        # Since the detrender might also be e.g. a slanted surface, therefore we have to provide lon,
         # lat and in the proper CoordinateMatrix format as well.
         # But, for saving the corrector surface as a tif, we only need the z-value which is
         # therefore extracted promptly afterwards
-        corrector_flat = detrender.forward(np.column_stack((p_lon, p_lat, residuals_predictions)))[:, 2]
+        corrector_flat = detrender.forward(np.column_stack((p_lon, p_lat, residuals_predictions)))[:,2]
+
+        # get fitted geoid by adding the corrector surface to the gravimetric geoid
+        fitted_geoid_flat = corrector_flat + sample_geotiff(self.gravimetric_geoid, np.column_stack((p_lon, p_lat, residuals_predictions)))[:,2]
 
         # Write output rasters, using metadata from gravgeoid raster
         metadata = read_geotiff_metadata(self.gravimetric_geoid)
@@ -311,52 +364,5 @@ class GeoidfitOperator(Operator):
         # output error estimates as standard deviations, in mm!
         write_geotiff(error_grid_filename, data_flat=np.sqrt(sigma2)*1000, metadata=metadata)
 
-
-class BiasEstimator(Operator):
-    """Very simple estimator of bias in the Z-direction
-
-    Solves the simple problem
-
-        Y = μ + X + ε
-
-    where μ is the bias, and Y and X are the target- and source-heights respectively, and
-    ε are the residuals.
-
-    Implemented as a Transformo operator for usage in other pipelines
-
-    TODO: maybe we can just use helmert 3 param
-    """
-    type: Literal["bias"] = "bias"
-    bias: float = None
-
-    def __init__(self, **kwargs) -> None:
-        super().__init__(**kwargs)
-
-    def _parameter_list(self) -> list[Parameter]:
-        params: list[Parameter] = []
-        params.append(Parameter("bias", self.bias))
-        return params
-
-    def _proj_name(self) -> str:
-        return "noop"
-
-    def estimate(
-        self,
-        source_coordinates: CoordinateMatrix,
-        target_coordinates: CoordinateMatrix,
-        source_weights: CoordinateMatrix,
-        target_weights: CoordinateMatrix,
-    ) -> None:
-        self.bias = np.mean(target_coordinates[:, 2] - source_coordinates[:, 2])
-
-    def forward(self, coordinates: CoordinateMatrix) -> CoordinateMatrix:
-        """Forward method of the bias estimator adds the bias"""
-        coords = coordinates.copy()
-        coords[:,2] = coords[:,2]  + self.bias
-        return coords
-
-    def inverse(self, coordinates: CoordinateMatrix) -> CoordinateMatrix:
-        """Inverse method of the bias estimator subtracts the bias"""
-        coords = coordinates.copy()
-        coords[:,2] = coords[:,2] - self.bias
-        return coords
+        # now save the fitted geoid
+        write_geotiff(self.fitted_geoid, data_flat=fitted_geoid_flat, metadata=metadata)
