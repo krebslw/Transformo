@@ -1,21 +1,18 @@
 # Demonstrate the use of the geoid fit operator for fitting a geoid model to gnss levelling data
 
+# Use ellipsoidal height vs levelled height as source- and target
+# Station,DVR90_KOTE,DVR90_T,H_EVRF2019,lat_etrs89,lon_etrs89,h_etrs89,source,t_source
 source_data:
-- name: Gravimetric geoid, sampled at the same locations as the target GNSS-levelling data
-  type: geotiff
-  tif_filename: ./test/data/kriging_data/gravgeoid2023.tif
-
-  # below this are the details necessary for reading the csv-file
-  filename: ./test/data/kriging_data/143_isl_rettelser_v01_with_column_labels.n
-  columns: ["station", "y", "x", "skip", "z", "sz"]
-
+- name: Ellipsoidal height
+  type: csv
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "skip", "skip", "skip", "y", "x", "z", "skip", "t"]
 
 target_data:
-- name: GNSS-levelling data used for DVR90(2023) geoid
+- name: Levelled heights
   type: csv
-  filename: ./test/data/kriging_data/143_isl_rettelser_v01_with_column_labels.n
-  # column with levelled heights is not used
-  columns: ["station", "y", "x", "skip", "z", "sz"]
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "z", "skip", "skip", "y", "x", "skip", "skip", "t"]
 
 
 operators:
@@ -30,6 +27,7 @@ operators:
 
   # Name of output files
   corrector_surface: ./examples/kriging_operator_outdir/corrector_surface.tif
+  fitted_geoid: ./examples/kriging_operator_outdir/fitted_geoid.tif
 
   # Tuning parameters.
   # The geoidfit operator is set up to use the same params as gravsoft!
