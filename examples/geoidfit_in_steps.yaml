@@ -1,0 +1,56 @@
+# Demonstrate the step-wise geoid fitting procedure
+
+# Pros of this method is, that we only need a simple and generic kriging
+# operator. The rest can be handled by existing Transformo operators
+# Con is, that we cant produce the final "fitted_geoid.tif" grid.
+
+# Station,DVR90_KOTE,DVR90_T,H_EVRF2019,lat_etrs89,lon_etrs89,h_etrs89,source,t_source
+source_data:
+- name: Ellipsoidal height
+  type: csv
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "skip", "skip", "skip", "y", "x", "z", "skip", "t"]
+
+target_data:
+- name: Levelled heights
+  type: csv
+  filename: ./test/data/dk_gnsslev/dk_gnsslev.csv
+  columns: ["station", "z", "skip", "skip", "y", "x", "skip", "skip", "t"]
+
+
+operators:
+- name: vgridshift, remove gravimetric geoid contribution
+  type: proj_operator
+  proj_string: |
+    +proj=vgridshift +grids=./test/data/kriging_data/gravgeoid2023.tif +multiplier=-1
+
+- name: remove trend, after this there is only the residual signal
+  type: helmert_3param
+
+- name: Kriging operator models the residual signal
+  type: kriging_operator
+
+  gravimetric_geoid: ./test/data/kriging_data/gravgeoid2023.tif
+  residual_surface: ./examples/kriging_operator_outdir/residual_surface.tif
+
+  # Tuning parameters.
+  # The geoidfit operator is set up to use the same params as gravsoft!
+  x_half: 60
+  stddev_minimum: 0.005
+  # grid_extent is inferred from the gravimetric geoid tif-file, so it is not set here
+
+
+presenters:
+- type: datasource_presenter
+  name: Present the datasource
+
+- type: coordinate_presenter
+  name: Coordinates. Det er den her der viser intermediate steps
+
+- type: residual_presenter
+  name: Present the datasource
+  coordinate_type: degrees
+
+- name: ENU Residuals
+  type: topocentricresidual_presenter
+  coordinate_type: degrees
