@@ -26,6 +26,7 @@ operators:
   gravimetric_geoid: ./test/data/kriging_data/gravgeoid2023.tif
 
   # Name of output files
+  residual_surface: ./examples/kriging_operator_outdir/residual_surface.tif
   corrector_surface: ./examples/kriging_operator_outdir/corrector_surface.tif
   fitted_geoid: ./examples/kriging_operator_outdir/fitted_geoid.tif
 
