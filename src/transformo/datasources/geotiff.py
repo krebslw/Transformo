@@ -53,18 +53,21 @@ def write_geotiff(geotiff: Path, data_flat: np.ndarray, metadata: dict):
 def sample_geotiff(geotiff: Path, coordinates: CoordinateMatrix) -> CoordinateMatrix:
     """Sample a geotiff at the given coordinates using proj's vgridshift operator"""
 
-    sampler = pyproj.Transformer.from_pipeline(f"+proj=vgridshift +grids={geotiff} +multiplier=1")
+    sampler = pyproj.Transformer.from_pipeline(f"+proj=vgridshift +grids=./{geotiff} +multiplier=1")
 
     # set z value to zero so we just get the value of the tiff
     coords = np.copy(coordinates)
     coords[:,2] = 0
     return np.asarray(sampler.transform(*coords.T)).T
 
+
 def get_geotiff_points(geotiff: Path) -> tuple[np.ndarray, np.ndarray]:
     """
     Get flattened lists of grid point coordinates from geotiff
     """
     metadata = read_geotiff_metadata(geotiff)
+    with rasterio.open(geotiff, "r") as src:
+        zs = src.read(1)
 
     height, width, transform = (metadata[p] for p in ["height", "width", "transform"])
 
@@ -75,7 +78,8 @@ def get_geotiff_points(geotiff: Path) -> tuple[np.ndarray, np.ndarray]:
     xs, ys = rasterio.transform.xy(transform, rows, cols, offset="center")
     xs = np.asarray(xs, dtype=float)
     ys = np.asarray(ys, dtype=float)
-    return xs, ys
+    zs = np.asarray(zs, dtype=float).ravel()
+    return xs, ys, zs
 
 class GeoTiffDataSource(CsvDataSource):
     """
